@@ -287,6 +287,41 @@ POST /api/schedules/{id}         same body → {}       (type must match the slo
 POST /api/schedules/{id}/delete  {}        → {}
 ```
 
+### Usage log (added 2026-12-01)
+
+```
+GET /api/usage?from=YYYY-MM-DD&to=YYYY-MM-DD&by=month|day   (≤ 800 days)
+  → { fields: ["period","dayType","hour","key","source","wh","minutes"],
+      rows: [["2026-11","weekday",9,"pump:pool","measured",942.1,60.0], ...],
+      calibration: { pool: 942, cleaner: 1176, ... },   // avg measured W per driver
+      firstMeasured: "2026-12-01T12:06", historyImported: "...", timeZone }
+```
+
+The bridge records **energy, never money.** `bridge/recorder.py` samples once a
+minute (`usageSampleSeconds`) into `bridge/usage.sqlite3` (git-ignored; a
+`--mock` run uses `usage-mock.sqlite3`), by pool-local day and hour
+(`timeZone`, default America/Los_Angeles — the Pi may run on UTC, but
+time-of-use pricing and the panel's history are on the pool's clock).
+
+- **`pump:<circuit>`** — measured watt-hours, attributed to the circuit setting
+  the pump's speed (highest speed among those on; `other` if none).
+- **`run:<circuit>`** — minutes on, for pool, spa, cleaner, spillway, jets. The
+  cleaner's booster pump is relay-switched and unmetered; the client prices it
+  from these minutes.
+- **`heat:pool|spa`** — minutes the heater was *firing* (`active`, not `on`).
+- **Stale readings are not sampled.** With the pool link down, `/api/state`
+  serves cache; billing those minutes would charge for an outage.
+- **Controller history** (12534, acked 12535; the data arrives as an
+  unsolicited 12502, caught by a handler) is imported once, clipped to before
+  the first measured minute so the two sources never overlap, as
+  `source: "controller"` rows: `run:pool`, `run:spa`, `heat:any` — on/off times
+  only, no watts. `calibration` is what the client uses to price them.
+- `dayType` folds in SDG&E's holidays, which price as weekends.
+
+Dollars, rate plans and rate history are the client's (see the app's Costs
+tab): prices change and plans get compared, and the measured record should not
+have to be rewritten when they do.
+
 ### Panel schedules
 
 These are the **controller's own** schedules, the same ones the vendor app and
@@ -328,6 +363,13 @@ app did not show: screenlogicpy reports SCG state as
 `ON_OFF.from_bool(state & 0x01)` — "the chlorinator is producing" — and a
 verdict applied to every row turned a healthy chlorinator into a permanent
 alarm. A reading is not a judgement.
+
+Each pump also carries `speeds: [{circuitId, speed, unit: "rpm" | "gpm"}]`,
+its per-circuit speed table (the vendor app's IntelliFlo screen), **read-only**.
+The pump runs at the highest speed among the circuits that are on; the client
+uses that to label which circuit is setting the current speed. Unused slots
+(circuit 0) are dropped. The mock's table is this pool's real one (Pool 2600,
+Spa 1500, Cleaner 2800, Spillway 2000); real mode reads it from the panel.
 
 Pump `gpm` is suppressed when it reads `0xFF`, the panel's no-data sentinel.
 This pool reported 255 gpm on both the original controller and its replacement,

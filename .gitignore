@@ -6,3 +6,7 @@ __pycache__/
 # per-site overrides). Kept out of git so `poollogic-update` never has to
 # reconcile a locally-modified tracked file.
 bridge/config.local.json
+
+# Usage log (bridge/recorder.py): machine state, like config.local.json.
+bridge/usage.sqlite3*
+bridge/usage-mock.sqlite3*

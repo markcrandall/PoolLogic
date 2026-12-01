@@ -14,6 +14,7 @@ from screenlogicpy.device_const.heat import HEAT_MODE, HEAT_STATE
 from screenlogicpy.device_const.system import COLOR_MODE
 
 import schedules
+import usage
 from errors import BackendUnavailable, PanelRejected
 from poollink import (
     LinkAction,
@@ -89,9 +90,32 @@ def _pumps(d):
                 "watts": _val(p.get("watts_now")),
                 "rpm": _val(p.get("rpm_now")),
                 "gpm": None if gpm == NO_DATA_BYTE else gpm,
+                "speeds": _pump_speeds(p),
             }
         )
     return pumps
+
+
+def _pump_speeds(p):
+    """The pump's per-circuit speed table — what the vendor app's IntelliFlo
+    screen lists (Pool 2600, Spa 1500, ...). The pump runs at the highest
+    speed among the circuits that are on. Eight slots are always reported;
+    a slot with circuit 0 is unused."""
+    speeds = []
+    for _, slot in sorted((p.get("preset") or {}).items(), key=lambda kv: str(kv[0])):
+        if not isinstance(slot, dict):
+            continue
+        cid = _val(slot.get("device_id"))
+        if not cid:
+            continue
+        speeds.append(
+            {
+                "circuitId": cid,
+                "speed": _val(slot.get("setpoint")),
+                "unit": "rpm" if _val(slot.get("is_rpm")) else "gpm",
+            }
+        )
+    return speeds
 
 
 # Flags worth surfacing. IntelliChem's are included only when non-zero: on a
@@ -379,6 +403,37 @@ class RealBackend:
             lambda: self.gateway.async_set_color_lights(SHOW_COMMANDS[show])
         )
         self._light_show = show
+
+    # -- Controller history ------------------------------------------------
+
+    async def fetch_history(self, start, end, timeout=30):
+        """The panel's own run history (usage.decode_history's shape). Unlike
+        every other request, the reply is not the response to the request:
+        12534 is acked by 12535, and the data follows as an unsolicited 12502,
+        so a handler catches it. A reconnect in between drops the handler with
+        the old socket; the wait then times out and the recorder retries."""
+        if not self.pool_up:
+            raise BackendUnavailable()
+        loop = asyncio.get_running_loop()
+        reply = loop.create_future()
+
+        async def on_history(data, *_):
+            if not reply.done():
+                reply.set_result(data)
+
+        try:
+            async with self._lock:
+                self.gateway.register_async_message_handler(usage.CODE_HISTORY_DATA, on_history)
+                await self.gateway.async_send_message(
+                    usage.CODE_HISTORY_REQUEST, usage.encode_history_request(start, end)
+                )
+            data = await asyncio.wait_for(reply, timeout)
+        except Exception as ex:
+            raise BackendUnavailable() from ex
+        finally:
+            with suppress(Exception):
+                self.gateway.remove_async_message_handler(usage.CODE_HISTORY_DATA)
+        return usage.decode_history(data)
 
     # -- Panel schedules --------------------------------------------------
     # The controller's own timetable (see schedules.py for the wire format).

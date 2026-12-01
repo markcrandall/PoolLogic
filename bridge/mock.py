@@ -14,6 +14,7 @@ from contextlib import suppress
 from datetime import datetime
 
 import schedules
+from datetime import timedelta
 from errors import BackendUnavailable
 from poollink import PoolLinkState
 from protocol import COM_OK, COM_POOL_UNREACHABLE
@@ -36,6 +37,15 @@ PANEL_CIRCUIT_NAMES = {
     507: "Cleaner",
     510: "Feature 1",
 }
+
+
+# This pool's IntelliFlo speed table, as the vendor app shows it.
+MOCK_PUMP_SPEEDS = (
+    {"circuitId": 505, "speed": 2600, "unit": "rpm"},   # Pool
+    {"circuitId": 500, "speed": 1500, "unit": "rpm"},   # Spa
+    {"circuitId": 507, "speed": 2800, "unit": "rpm"},   # Cleaner
+    {"circuitId": 506, "speed": 2000, "unit": "rpm"},   # Spillway
+)
 
 
 def _now():
@@ -203,19 +213,26 @@ class MockBackend:
             for cid, label in sorted(PANEL_CIRCUIT_NAMES.items())
         ]
 
-        # Pump telemetry tracks whether anything is actually circulating, so
-        # the numbers move when you toggle circuits instead of sitting still.
-        running = any(
-            self._circuits.get(name) for name in ("pool", "spa", "jets", "cleaner")
+        # Pump telemetry follows the panel's rule: the pump runs at the
+        # highest speed among the circuits that are on, so the numbers move
+        # when you toggle circuits instead of sitting still. Watts follow the
+        # pump affinity law (power ~ speed cubed), scaled to ~2.2 kW at 3450.
+        rpm = max(
+            (s["speed"] for s in MOCK_PUMP_SPEEDS
+             if self._circuits.get(by_id.get(s["circuitId"]))),
+            default=0,
         )
+        running = rpm > 0
+        watts = round(2200 * (rpm / 3450) ** 3 * self._pump_watts / 1450) if running else 0
         pumps = [
             {
                 "id": 0,
                 "type": 1,
                 "running": running,
-                "watts": round(self._pump_watts) if running else 0,
-                "rpm": 3000 if running else 0,
-                "gpm": 68 if running else 0,
+                "watts": watts,
+                "rpm": rpm,
+                "gpm": round(rpm / 40) if running else None,
+                "speeds": [dict(s) for s in MOCK_PUMP_SPEEDS],
             }
         ]
 
@@ -286,6 +303,24 @@ class MockBackend:
     async def set_lights(self, show):
         self._command_gate()
         self._apply_later(lambda: setattr(self, "_light_show", show))
+
+    # -- Controller history ------------------------------------------------
+
+    async def fetch_history(self, start, end):
+        """Two weeks of plausible runs — a real panel keeps a short history —
+        built from the seeded schedules: pool 8-4 daily, the spa Fri/Sat
+        evenings with the heater on for its first 45 minutes."""
+        self._command_gate()
+        runs = {"poolRuns": [], "spaRuns": [], "heaterRuns": []}
+        day = max(start, end - timedelta(days=14)).replace(hour=0, minute=0, second=0, microsecond=0)
+        while day < end:
+            runs["poolRuns"].append((day.replace(hour=8), day.replace(hour=16)))
+            if day.weekday() in (4, 5):
+                spa_on = day.replace(hour=18, minute=30)
+                runs["spaRuns"].append((spa_on, day.replace(hour=21)))
+                runs["heaterRuns"].append((spa_on, spa_on + timedelta(minutes=45)))
+            day += timedelta(days=1)
+        return {k: [(a, min(b, end)) for a, b in v if a < end] for k, v in runs.items()}
 
     # -- Panel schedules --------------------------------------------------
     # Written immediately, with no APPLY_DELAY: on a real panel these are

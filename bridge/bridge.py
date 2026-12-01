@@ -7,6 +7,7 @@ circuit ID. See DESIGN.md for the API contract.
 """
 
 import argparse
+from datetime import date
 import inspect
 import ipaddress
 import json
@@ -21,6 +22,8 @@ import schedules
 from errors import BackendUnavailable, PanelRejected
 from led import StatusLedTask
 from mock import MockBackend
+from recorder import UsageRecorder
+from usage import UsageStore
 from protocol import COM_POOL_UNREACHABLE
 
 # mimetypes consults the Windows registry, so the type served for .js is
@@ -60,9 +63,10 @@ async def read_json(request):
 
 
 class Api:
-    def __init__(self, backend, config):
+    def __init__(self, backend, config, store=None):
         self.backend = backend
         self.config = config
+        self.store = store
         # Settable circuits derive from config so the whitelist and the
         # backend's ID map can never drift apart.
         #
@@ -83,6 +87,7 @@ class Api:
             web.post("/api/heat/{body}/off", self.heat_off),
             web.post("/api/heat/{body}/setpoint", self.set_setpoint),
             web.post("/api/lights", self.set_lights),
+            web.get("/api/usage", self.get_usage),
             web.get("/api/schedules", self.get_schedules),
             web.post("/api/schedules", self.add_schedule),
             web.post(r"/api/schedules/{id:\d+}", self.set_schedule),
@@ -163,6 +168,38 @@ class Api:
         if body is None or body.get("show") not in SHOWS:
             return bad_request(f'expected {{"show": one of {list(SHOWS)}}}')
         return await self._run(self.backend.set_lights(body["show"]))
+
+    # -- Usage log (DESIGN.md, "Usage log") ------------------------------------
+    # Energy and run time only. Dollars are the client's: it holds the rates.
+
+    USAGE_FIELDS = ["period", "dayType", "hour", "key", "source", "wh", "minutes"]
+    USAGE_MAX_DAYS = 800
+
+    async def get_usage(self, request):
+        if self.store is None:
+            return web.json_response({"error": "usage log unavailable"}, status=503)
+        q = request.query
+        try:
+            start = date.fromisoformat(q.get("from", ""))
+            end = date.fromisoformat(q.get("to", ""))
+        except ValueError:
+            return bad_request("from and to must be dates, YYYY-MM-DD")
+        by = q.get("by", "month")
+        if by not in ("month", "day"):
+            return bad_request("by must be month or day")
+        if end < start or (end - start).days > self.USAGE_MAX_DAYS:
+            return bad_request(f"to must be on or after from, at most {self.USAGE_MAX_DAYS} days")
+        first = self.store.first_measured()
+        return web.json_response(
+            {
+                "fields": self.USAGE_FIELDS,
+                "rows": self.store.summary(start.isoformat(), end.isoformat(), by),
+                "calibration": self.store.calibration(),
+                "firstMeasured": first.isoformat(timespec="minutes") if first else None,
+                "historyImported": self.store.get_meta("historyImported"),
+                "timeZone": self.config.get("timeZone", "America/Los_Angeles"),
+            }
+        )
 
     # -- Panel schedules (DESIGN.md, "Panel schedules") ----------------------
     # POST for delete as well, not DELETE: the origin guard's Content-Type rule
@@ -500,10 +537,10 @@ async def guard_middleware(request, handler):
     return await handler(request)
 
 
-def build_app(backend, config, mock_controls=None):
+def build_app(backend, config, mock_controls=None, store=None):
     app = web.Application(middlewares=[guard_middleware])
     app["config"] = config
-    app.add_routes(Api(backend, config).routes())
+    app.add_routes(Api(backend, config, store).routes())
     if mock_controls is not None:
         app.add_routes(mock_controls.routes())
     app.add_routes([
@@ -541,7 +578,13 @@ def main():
         mock_controls = None
         label = f"REAL pool at {config['adapterIp']}"
 
-    app = build_app(backend, config, mock_controls=mock_controls)
+    # The usage log lives beside the bridge, git-ignored. A mock run gets its
+    # own file so testing never mixes simulated watts into the real record.
+    default_db = BRIDGE_DIR / ("usage-mock.sqlite3" if args.mock else "usage.sqlite3")
+    store = UsageStore(config.get("usageDb") or str(default_db))
+    recorder = UsageRecorder(backend, config, store)
+
+    app = build_app(backend, config, mock_controls=mock_controls, store=store)
 
     status_led = StatusLedTask(config, lambda: backend.link_state)
 
@@ -551,7 +594,7 @@ def main():
         # That asymmetry is a trap: making a start() async later would leave an
         # un-awaited coroutine here and the bridge would come up with no pool
         # connection. Awaiting anything awaitable keeps this correct either way.
-        for begin in (backend.start, status_led.start):
+        for begin in (backend.start, status_led.start, recorder.start):
             started = begin()
             if inspect.isawaitable(started):
                 await started
@@ -564,7 +607,9 @@ def main():
         # runs on `systemctl restart` as well as Ctrl+C. LED first, so it stops
         # flashing while the adapter disconnect is in flight.
         await status_led.stop()
+        await recorder.stop()
         await backend.close()
+        store.close()
         print("PoolLogic bridge stopped cleanly", flush=True)
 
     app.on_startup.append(on_startup)
