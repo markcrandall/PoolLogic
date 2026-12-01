@@ -17,7 +17,8 @@ from pathlib import Path
 
 from aiohttp import web
 
-from errors import BackendUnavailable
+import schedules
+from errors import BackendUnavailable, PanelRejected
 from led import StatusLedTask
 from mock import MockBackend
 from protocol import COM_POOL_UNREACHABLE
@@ -82,6 +83,10 @@ class Api:
             web.post("/api/heat/{body}/off", self.heat_off),
             web.post("/api/heat/{body}/setpoint", self.set_setpoint),
             web.post("/api/lights", self.set_lights),
+            web.get("/api/schedules", self.get_schedules),
+            web.post("/api/schedules", self.add_schedule),
+            web.post(r"/api/schedules/{id:\d+}", self.set_schedule),
+            web.post(r"/api/schedules/{id:\d+}/delete", self.delete_schedule),
         ]
 
     async def get_state(self, request):
@@ -158,6 +163,93 @@ class Api:
         if body is None or body.get("show") not in SHOWS:
             return bad_request(f'expected {{"show": one of {list(SHOWS)}}}')
         return await self._run(self.backend.set_lights(body["show"]))
+
+    # -- Panel schedules (DESIGN.md, "Panel schedules") ----------------------
+    # POST for delete as well, not DELETE: the origin guard's Content-Type rule
+    # is written for POST, and one verb for every write keeps it that way.
+
+    async def get_schedules(self, request):
+        try:
+            events = await self.backend.get_schedules()
+        except BackendUnavailable:
+            return web.json_response({"error": COM_POOL_UNREACHABLE}, status=503)
+        names = await self._circuit_names()
+        for event in events:
+            event["circuitName"] = names.get(event["circuitId"])
+        return web.json_response(
+            {
+                "events": events,
+                "circuits": [{"id": cid, "name": name} for cid, name in sorted(names.items())],
+                "heatModes": list(schedules.HEAT_CMDS),
+                "setpointMin": self.config["setpointMin"],
+                "setpointMax": self.config["setpointMax"],
+            }
+        )
+
+    async def add_schedule(self, request):
+        event, error = await self._parse_schedule(request)
+        if error:
+            return error
+        return await self._run_schedule(self.backend.add_schedule(event), ok=lambda sid: {"id": sid})
+
+    async def set_schedule(self, request):
+        schedule_id = int(request.match_info["id"])
+        existing, error = await self._existing_schedule(schedule_id)
+        if error:
+            return error
+        event, error = await self._parse_schedule(request)
+        if error:
+            return error
+        # The slot's type is fixed when ADD allocates it; a SET that claims
+        # the other type would flip the flag bit under a slot the panel files
+        # elsewhere. Say so instead of finding out what the panel does.
+        if event["type"] != existing["type"]:
+            return bad_request("a schedule's type can't be changed; delete it and add a new one")
+        return await self._run_schedule(self.backend.set_schedule(schedule_id, event))
+
+    async def delete_schedule(self, request):
+        schedule_id = int(request.match_info["id"])
+        _, error = await self._existing_schedule(schedule_id)
+        if error:
+            return error
+        return await self._run_schedule(self.backend.delete_schedule(schedule_id))
+
+    async def _circuit_names(self):
+        info = await self.backend.get_panel_info()
+        return {c["id"]: c["name"] for c in info.get("circuits", []) if c.get("id") is not None}
+
+    async def _parse_schedule(self, request):
+        body = await read_json(request)
+        if body is None:
+            return None, bad_request("expected JSON body")
+        event, message = schedules.parse_event(
+            body,
+            self.backend.schedule_circuits(),
+            self.config["setpointMin"],
+            self.config["setpointMax"],
+        )
+        return (event, None) if event else (None, bad_request(message))
+
+    async def _existing_schedule(self, schedule_id):
+        """Read before writing, so a stale page editing a schedule someone
+        deleted at the panel gets a 404 rather than a SET into an empty slot."""
+        try:
+            events = await self.backend.get_schedules()
+        except BackendUnavailable:
+            return None, web.json_response({"error": COM_POOL_UNREACHABLE}, status=503)
+        for event in events:
+            if event["id"] == schedule_id:
+                return event, None
+        return None, web.json_response({"error": "no such schedule"}, status=404)
+
+    async def _run_schedule(self, coro, ok=lambda _result: {}):
+        try:
+            result = await coro
+        except BackendUnavailable:
+            return web.json_response({"error": COM_POOL_UNREACHABLE}, status=503)
+        except PanelRejected as ex:
+            return web.json_response({"error": f"the panel refused it: {ex}"}, status=409)
+        return web.json_response(ok(result))
 
     async def _run(self, coro):
         try:

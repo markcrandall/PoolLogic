@@ -13,7 +13,8 @@ from screenlogicpy import ScreenLogicGateway
 from screenlogicpy.device_const.heat import HEAT_MODE, HEAT_STATE
 from screenlogicpy.device_const.system import COLOR_MODE
 
-from errors import BackendUnavailable
+import schedules
+from errors import BackendUnavailable, PanelRejected
 from poollink import (
     LinkAction,
     PoolLinkEvent,
@@ -378,6 +379,68 @@ class RealBackend:
             lambda: self.gateway.async_set_color_lights(SHOW_COMMANDS[show])
         )
         self._light_show = show
+
+    # -- Panel schedules --------------------------------------------------
+    # The controller's own timetable (see schedules.py for the wire format).
+    # Not part of /api/state and not refreshed by the run loop: schedules are
+    # configuration, read on demand by the one page that shows them.
+
+    def schedule_circuits(self):
+        """The circuit IDs the panel reports — what a schedule may target."""
+        return {
+            cid for cid in (self.gateway.get_data().get("circuit") or {})
+            if isinstance(cid, int)
+        }
+
+    async def get_schedules(self):
+        events = []
+        for sched_type in (schedules.TYPE_RECURRING, schedules.TYPE_RUN_ONCE):
+            data = await self._panel_io(
+                schedules.CODE_GET, schedules.encode_get(sched_type)
+            )
+            events.extend(schedules.decode_list(data or b""))
+        return events
+
+    async def add_schedule(self, event):
+        """Two writes: ADD allocates an empty slot, SET fills it. If the fill
+        fails the slot is deleted again, best effort, so a failed add doesn't
+        leave a blank event on the panel for someone to puzzle over."""
+        reply = await self._panel_io(
+            schedules.CODE_ADD, schedules.encode_add(schedules.TYPES[event["type"]])
+        )
+        schedule_id = schedules.decode_add(reply)
+        try:
+            await self._panel_io(schedules.CODE_SET, schedules.encode_set(schedule_id, event))
+        except (BackendUnavailable, PanelRejected):
+            with suppress(BackendUnavailable, PanelRejected):
+                await self._panel_io(
+                    schedules.CODE_DELETE, schedules.encode_delete(schedule_id)
+                )
+            raise
+        return schedule_id
+
+    async def set_schedule(self, schedule_id, event):
+        await self._panel_io(schedules.CODE_SET, schedules.encode_set(schedule_id, event))
+
+    async def delete_schedule(self, schedule_id):
+        await self._panel_io(schedules.CODE_DELETE, schedules.encode_delete(schedule_id))
+
+    async def _panel_io(self, code, payload):
+        """One raw protocol exchange under the gateway lock. Shares _cmd's
+        gate and lock but not its post-command refresh: nothing a schedule
+        write changes shows up in /api/state."""
+        if not self.pool_up:
+            raise BackendUnavailable()
+        try:
+            async with self._lock:
+                return await self.gateway.async_send_message(code, payload)
+        except Exception as ex:
+            # screenlogicpy reports a refusal as an error whose text names the
+            # response code; there is no structured field to test instead.
+            text = str(ex)
+            if "Bad Parameter" in text or "Invalid Request" in text:
+                raise PanelRejected(text) from ex
+            raise BackendUnavailable() from ex
 
     # -- Internals --------------------------------------------------------
 

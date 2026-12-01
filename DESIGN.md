@@ -68,7 +68,9 @@ icon and title on iOS/Android.
 | Temperatures | read-only banner: air / pool / spa; a water temp renders muted with a "last reading" hint while its body isn't circulating (the controller only measures flowing water, so idle-body temps are frozen at the last circulated reading) | polled; the pool circuit (505) drives this, and since 5.2 it is settable rather than read-only |
 | Com status | header dot + banners; manual Reconnect when offline | see Connection FSM |
 
-No solar modes, no schedules, no chemistry — out of scope by decision.
+No solar modes, no chemistry — out of scope by decision. Schedules were on
+this list until 2026-12-01; the panel's own schedules are now readable and
+editable (see "Panel schedules" under the API contract).
 Heat control is deliberately "turn on + setpoint / turn off" only.
 
 ### Bridge-host status LED (added 2026-07-22)
@@ -266,6 +268,54 @@ path are testable without waiting on weather or a fault.
 `command_timeout` stalls every command at once, which cannot reproduce the one
 case that matters for a command that writes twice: `mode` lands its spa circuit
 and loses its courtesy heat. See 4.2.
+
+Panel schedules (added 2026-12-01):
+
+```
+GET  /api/schedules → { events: [ { id: 700, type: "recurring" | "once",
+                                    circuitId: 505, circuitName: "Pool",
+                                    start: 480, stop: 960,      // minutes after midnight
+                                    days: [0..6],               // 0 = Sunday
+                                    heatMode: "off" | "solar" | "solarPreferred"
+                                              | "heater" | "dontChange",
+                                    setHeat: bool, heatSetpoint: 101 | null } ],
+                        circuits: [ {id, name} ], heatModes: [...],
+                        setpointMin, setpointMax }
+POST /api/schedules              {type, circuitId, start, stop, days,
+                                  heatMode, setHeat, heatSetpoint} → {id}
+POST /api/schedules/{id}         same body → {}       (type must match the slot)
+POST /api/schedules/{id}/delete  {}        → {}
+```
+
+### Panel schedules
+
+These are the **controller's own** schedules, the same ones the vendor app and
+the panel's keypad edit, so they run whether or not any phone or PC is awake.
+screenlogicpy 0.9.x has no schedule support; `bridge/schedules.py` encodes the
+four protocol messages (12542 get, 12544 add, 12546 delete, 12548 set) in the
+layouts node-screenlogic uses, and `RealBackend._panel_io` sends them through
+`gateway.async_send_message` under the same lock as every other write.
+
+- **IDs are raw.** node-screenlogic shifts schedule and circuit IDs to 1-based
+  numbers; we don't, because the raw circuit number is what config.json,
+  screenlogicpy and `/api/panel` already use.
+- **Days convert in one place.** The client speaks `Date.getDay()` (0 =
+  Sunday); the panel's mask has Monday in bit 0 and Sunday in bit 6.
+  `days_to_mask` / `mask_to_days` are the only translation.
+- **Add is two writes.** ADD allocates an empty slot and SET fills it; if the
+  fill fails, the slot is deleted again so a failed add leaves no blank event.
+- **Writes read first.** Edit and delete fetch the list and 404 an ID that is
+  gone, so a stale page cannot SET into a slot someone deleted at the panel.
+- **A refusal is not an outage.** The panel answering BAD_PARAMETER /
+  INVALID_REQUEST raises `PanelRejected` → 409 with the panel's text, never the
+  503 `pool_unreachable`, which would send someone to check the wifi.
+- **Validation is pure** (`schedules.parse_event`): circuit must be one the
+  panel reports, times 0–1439, days non-empty, setpoint within config bounds
+  and only when `setHeat`. `tests/test_schedules.py` covers it and the wire
+  format without a panel.
+
+Not yet verified against this pool's panel — first use should be a harmless
+edit (e.g. a light) checked against the vendor app.
 
 `GET /api/config` and `GET /api/panel` serve the config page only (kept off
 `/api/state`, which every phone polls every 5s). `/api/panel` returns

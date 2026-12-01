@@ -8,10 +8,12 @@ exercise the client FSM failure paths.
 
 import asyncio
 import random
+import struct
 import time
 from contextlib import suppress
 from datetime import datetime
 
+import schedules
 from errors import BackendUnavailable
 from poollink import PoolLinkState
 from protocol import COM_OK, COM_POOL_UNREACHABLE
@@ -80,6 +82,24 @@ class MockBackend:
         self._light_show = None
         self._drift_task = None
         self._pump_watts = 1450.0
+        # Panel schedules, keyed by the panel's raw schedule ID. Seeded so the
+        # schedule page has something to show; IDs start at 700 because that
+        # is roughly where real panels number them (node-screenlogic's
+        # "friendly" IDs are raw - 699).
+        self._schedules = {}
+        self._next_schedule_id = 700
+        for ev in (
+            {"type": "recurring", "circuitId": 505, "start": 8 * 60, "stop": 16 * 60,
+             "days": list(range(7)), "heatMode": "dontChange", "setHeat": False,
+             "heatSetpoint": None},
+            {"type": "recurring", "circuitId": 507, "start": 10 * 60, "stop": 12 * 60,
+             "days": [1, 4], "heatMode": "dontChange", "setHeat": False,
+             "heatSetpoint": None},
+            {"type": "recurring", "circuitId": 500, "start": 18 * 60 + 30,
+             "stop": 21 * 60, "days": [5, 6], "heatMode": "heater", "setHeat": True,
+             "heatSetpoint": 101},
+        ):
+            self._store_schedule(self._alloc_schedule_id(), ev)
 
     @property
     def pool_up(self):
@@ -266,6 +286,45 @@ class MockBackend:
     async def set_lights(self, show):
         self._command_gate()
         self._apply_later(lambda: setattr(self, "_light_show", show))
+
+    # -- Panel schedules --------------------------------------------------
+    # Written immediately, with no APPLY_DELAY: on a real panel these are
+    # configuration writes acknowledged in one round trip, not relay changes
+    # the client has to wait to see confirmed.
+
+    def schedule_circuits(self):
+        return set(PANEL_CIRCUIT_NAMES)
+
+    async def get_schedules(self):
+        self._command_gate()
+        return [dict(ev, id=sid) for sid, ev in sorted(self._schedules.items())]
+
+    async def add_schedule(self, event):
+        self._command_gate()
+        sid = self._alloc_schedule_id()
+        self._store_schedule(sid, event)
+        return sid
+
+    async def set_schedule(self, schedule_id, event):
+        self._command_gate()
+        self._store_schedule(schedule_id, event)
+
+    async def delete_schedule(self, schedule_id):
+        self._command_gate()
+        self._schedules.pop(schedule_id, None)
+
+    def _alloc_schedule_id(self):
+        sid = self._next_schedule_id
+        self._next_schedule_id += 1
+        return sid
+
+    def _store_schedule(self, sid, event):
+        # Through the real wire format and back, so the mock can never hold an
+        # event the panel couldn't: whatever encode_set drops, this drops too.
+        record = schedules.encode_set(sid, event)[4:]
+        (stored,) = schedules.decode_list(struct.pack("<I", 1) + record)
+        stored.pop("id")
+        self._schedules[sid] = stored
 
     # -- Internals --------------------------------------------------------
 
