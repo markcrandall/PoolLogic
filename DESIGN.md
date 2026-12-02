@@ -356,6 +356,13 @@ edit (e.g. a light) checked against the vendor app.
 `/api/state`, which every phone polls every 5s). `/api/panel` returns
 `{circuits, pumps, status, alerts, equipment}`.
 
+**`diagnostics`** (added 2026-12-02) carries raw panel values whose meaning
+isn't established, shown but never alerted on. First entry: the status
+message's `active_alert` field. It was surfaced as "Panel alert code" in
+`alerts` until it read 1 while the vendor app's System Alerts showed none —
+node-screenlogic's "number of active alarms" reading of it does not hold on
+this panel.
+
 **`status` and `alerts` are separate on purpose.** `status` holds readings and
 carries no verdict; `alerts` holds fault conditions only and is empty when
 healthy. Mixing them is what made the page claim a fault the manufacturer's own

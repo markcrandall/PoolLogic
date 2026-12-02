@@ -167,17 +167,26 @@ def _alerts(d):
     """Faults only. An empty list is the healthy case and says so."""
     items = []
 
-    alert = _val(d.get("controller", {}).get("sensor", {}).get("active_alert"), 0)
-    if alert:
-        # A panel alert code, not a flag: surfaced raw because its meaning is
-        # undocumented here, and inventing a label would be worse than showing
-        # the number.
-        items.append({"label": "Panel alert code", "value": alert})
+    # controller.sensor.active_alert is deliberately NOT read here. It was,
+    # as "Panel alert code", until it read 1 on 2026-12-02 while the vendor
+    # app's System Alerts showed none. node-screenlogic calls the same field
+    # "alarms" (a count), but on this panel a non-zero value is not a fault.
+    # It is reported raw under "diagnostics" instead (_diagnostics).
 
     alarms = (d.get("intellichem") or {}).get("alarm") or {}
     for key, label in _ALARM_LABELS:
         if _val(alarms.get(key), 0):
             items.append({"label": label, "value": "active"})
+    return items
+
+
+def _diagnostics(d):
+    """Raw panel values whose meaning isn't established. Shown for
+    observation, never as a verdict: nothing here raises an alert."""
+    items = []
+    value = _val(d.get("controller", {}).get("sensor", {}).get("active_alert"))
+    if value is not None:
+        items.append({"label": "Panel alarm field (active_alert)", "value": value})
     return items
 
 
@@ -370,6 +379,7 @@ class RealBackend:
             "pumps": _pumps(d),
             "status": _status(d),
             "alerts": _alerts(d),
+            "diagnostics": _diagnostics(d),
             "equipment": _equipment(d),
         }
 
