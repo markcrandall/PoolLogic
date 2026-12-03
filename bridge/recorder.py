@@ -17,6 +17,7 @@ import usage
 STALE_SECONDS = 180
 HISTORY_LOOKBACK_DAYS = 366     # ask for a year; the panel returns what it kept
 HISTORY_RETRY_SECONDS = 6 * 3600
+WATCH_SECONDS = 10              # change log resolution; reads cached state only
 
 
 def pool_now(tz_name):
@@ -40,18 +41,46 @@ class UsageRecorder:
         self.tz = config.get("timeZone", "America/Los_Angeles")
         self.interval = max(10, int(config.get("usageSampleSeconds", 60)))
         self._task = None
+        self._watch_task = None
+        self._flags = None
         self._last = None
         self._history_next = 0.0
 
     def start(self):
-        self._task = asyncio.get_event_loop().create_task(self._loop())
+        loop = asyncio.get_event_loop()
+        self._task = loop.create_task(self._loop())
+        self._watch_task = loop.create_task(self._watch())
 
     async def stop(self):
-        if self._task is not None:
-            self._task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        for name in ("_task", "_watch_task"):
+            task = getattr(self, name)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                setattr(self, name, None)
+
+    async def _watch(self):
+        """Every WATCH_SECONDS, record what changed since the last reading.
+        get_state() serves the bridge's cache, so this adds no traffic to the
+        adapter. While the pool link is down only comStatus can change, so an
+        outage shows as one event each way rather than as phantom switching."""
+        while True:
+            try:
+                await self.watch_once()
+            except Exception as ex:
+                print(f"change log failed ({ex!r})", flush=True)
+            await asyncio.sleep(WATCH_SECONDS)
+
+    async def watch_once(self):
+        state = await self.backend.get_state()
+        flags = usage.state_flags(state)
+        if state.get("comStatus") != "ok" and self._flags is not None:
+            # Cached circuit values aren't news; keep the last real ones.
+            flags = dict(self._flags, comStatus=flags["comStatus"])
+        changes = usage.diff_flags(self._flags, flags)
+        self._flags = flags
+        self.store.add_events(pool_now(self.tz), changes)
 
     async def _loop(self):
         while True:

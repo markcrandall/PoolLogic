@@ -182,6 +182,35 @@ def decode_history(data):
     return out
 
 
+# --- Change log (pure) ---------------------------------------------------------------
+# Exact times of every state change, for questions the hourly usage rows can't
+# answer: what switched on at 2:51, did it flicker, did freeze mode or the
+# heater change with it. The panel never says *who* changed a circuit; when
+# and alongside what is the most the bridge can know.
+
+def state_flags(state):
+    """The watched facts of one /api/state reading, as {name: value}."""
+    flags = {"comStatus": state.get("comStatus"), "freezeMode": bool(state.get("freezeMode"))}
+    for name, on in (state.get("circuits") or {}).items():
+        flags["circuit:" + name] = bool(on)
+    for body, h in (state.get("heat") or {}).items():
+        flags[f"heat:{body}:on"] = bool((h or {}).get("on"))
+        flags[f"heat:{body}:firing"] = bool((h or {}).get("active"))
+    for key in ("poolDelay", "spaDelay", "cleanerDelay"):
+        if key in state:
+            flags[key] = state.get(key)
+    return flags
+
+
+def diff_flags(old, new):
+    """[(name, old, new)] for every fact that changed. The first reading
+    (old is None) is recorded whole, so the log always starts from a known
+    state rather than from a change."""
+    if old is None:
+        return [(k, None, v) for k, v in sorted(new.items())]
+    return [(k, old.get(k), v) for k, v in sorted(new.items()) if old.get(k) != v]
+
+
 # --- Store ------------------------------------------------------------------------
 
 class UsageStore:
@@ -192,6 +221,9 @@ class UsageStore:
             minutes REAL NOT NULL DEFAULT 0,
             PRIMARY KEY (day, hour, key, source));
         CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS events (
+            at TEXT NOT NULL, name TEXT NOT NULL, old TEXT, new TEXT);
+        CREATE INDEX IF NOT EXISTS events_at ON events (at);
     """
     UPSERT = """
         INSERT INTO usage (day, hour, key, source, wh, minutes) VALUES (?, ?, ?, ?, ?, ?)
@@ -272,6 +304,25 @@ class UsageStore:
             [p, t, h, k, s, round(wh, 2), round(m, 2)]
             for (p, t, h, k, s), (wh, m) in sorted(agg.items())
         ]
+
+    def add_events(self, when, changes):
+        """when: naive pool-local datetime; changes: diff_flags() output."""
+        if not changes:
+            return
+        at = when.isoformat(timespec="seconds")
+        self.db.executemany(
+            "INSERT INTO events (at, name, old, new) VALUES (?, ?, ?, ?)",
+            [(at, n, None if o is None else str(o), None if v is None else str(v)) for n, o, v in changes],
+        )
+        self.db.commit()
+
+    def events(self, start, end, limit=5000):
+        """Changes with start <= at < end (ISO strings, pool-local)."""
+        cur = self.db.execute(
+            "SELECT at, name, old, new FROM events WHERE at >= ? AND at < ? ORDER BY at, rowid LIMIT ?",
+            (start, end, limit),
+        )
+        return [list(r) for r in cur]
 
     def calibration(self):
         """Average measured pump watts per driving circuit — how the client

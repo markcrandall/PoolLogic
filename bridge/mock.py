@@ -311,7 +311,7 @@ class MockBackend:
         built from the seeded schedules: pool 8-4 daily, the spa Fri/Sat
         evenings with the heater on for its first 45 minutes."""
         self._command_gate()
-        runs = {"poolRuns": [], "spaRuns": [], "heaterRuns": []}
+        runs = {"poolRuns": [], "spaRuns": [], "heaterRuns": [], "airTemps": []}
         day = max(start, end - timedelta(days=14)).replace(hour=0, minute=0, second=0, microsecond=0)
         while day < end:
             runs["poolRuns"].append((day.replace(hour=8), day.replace(hour=16)))
@@ -319,8 +319,13 @@ class MockBackend:
                 spa_on = day.replace(hour=18, minute=30)
                 runs["spaRuns"].append((spa_on, day.replace(hour=21)))
                 runs["heaterRuns"].append((spa_on, spa_on + timedelta(minutes=45)))
+            for hour in range(0, 24, 2):  # a mild Fallbrook December day
+                runs["airTemps"].append((day.replace(hour=hour), 50 + round(14 * max(0, 1 - abs(hour - 14) / 10))))
             day += timedelta(days=1)
-        return {k: [(a, min(b, end)) for a, b in v if a < end] for k, v in runs.items()}
+        temps = [(t, v) for t, v in runs.pop("airTemps") if start <= t < end]
+        out = {k: [(a, min(b, end)) for a, b in v if a < end and b > start] for k, v in runs.items()}
+        out["airTemps"] = temps
+        return out
 
     # -- Panel schedules --------------------------------------------------
     # Written immediately, with no APPLY_DELAY: on a real panel these are

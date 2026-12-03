@@ -322,6 +322,28 @@ Dollars, rate plans and rate history are the client's (see the app's Costs
 tab): prices change and plans get compared, and the measured record should not
 have to be rewritten when they do.
 
+### Change log and controller history (added 2026-12-03)
+
+```
+GET /api/events?from=…&to=…    → {fields: [at, name, old, new], rows, timeZone}
+GET /api/history?from=…&to=…   → {airTemps: [[at, °F]], poolTemps, spaTemps, …,
+                                   poolRuns: [[on, off]], spaRuns, heaterRuns, …}
+     from/to: YYYY-MM-DD or YYYY-MM-DDTHH:MM, pool-local; history ≤ 7 days
+```
+
+Added after the spa ran 2:51–7:04 am with nobody using it and no schedule
+near it. The hourly usage rows show *that* it ran, not what switched with it.
+
+- **Change log** (`events` table, `recorder._watch`): every 10 s the cached
+  state is compared with the last; each changed fact (circuits, heater on vs
+  firing, freeze mode, valve delays, pool link) is stored with its time. The
+  first reading is stored whole so the log starts from a known state. While
+  the pool link is down only `comStatus` is recorded — cached circuit values
+  aren't news. The panel never says *who* changed a circuit.
+- **Controller history** is what the panel itself recorded, notably the **air
+  temperature freeze protection acts on**, which can differ from the weather
+  if the sensor is faulty or badly placed.
+
 ### Panel schedules
 
 These are the **controller's own** schedules, the same ones the vendor app and

@@ -142,3 +142,41 @@ class Store(unittest.TestCase):
         rows = self.s.summary("2026-11-02", "2026-11-02", by="day")
         self.assertEqual(sum(r[6] for r in rows), 150.0)
         self.assertTrue(all(r[4] == "controller" for r in rows))
+
+
+class ChangeLog(unittest.TestCase):
+    def st(self, **kw):
+        base = state(**kw.pop("circuits", {}))
+        base["comStatus"] = "ok"
+        base["freezeMode"] = kw.get("freeze", False)
+        return base
+
+    def test_first_reading_is_recorded_whole(self):
+        changes = U.diff_flags(None, U.state_flags(self.st()))
+        self.assertIn(("circuit:spa", None, False), changes)
+        self.assertIn(("freezeMode", None, False), changes)
+
+    def test_only_changes_after_that(self):
+        a = U.state_flags(self.st())
+        b = U.state_flags(self.st(circuits={"spa": True}))
+        self.assertEqual(U.diff_flags(a, b), [("circuit:spa", False, True)])
+
+    def test_heater_on_and_firing_are_separate(self):
+        a = U.state_flags(self.st(circuits={"spa": True}))
+        s = self.st(circuits={"spa": True})
+        s["heat"]["spa"]["on"] = True
+        s["heat"]["spa"]["active"] = True
+        self.assertEqual(
+            U.diff_flags(a, U.state_flags(s)),
+            [("heat:spa:firing", False, True), ("heat:spa:on", False, True)],
+        )
+
+    def test_store_round_trip_and_window(self):
+        s = U.UsageStore(":memory:")
+        s.add_events(datetime(2026, 12, 3, 2, 51, 10), [("circuit:spa", False, True)])
+        s.add_events(datetime(2026, 12, 3, 7, 4, 0), [("circuit:spa", True, False)])
+        self.assertEqual(
+            s.events("2026-12-03T02:00:00", "2026-12-03T03:00:00"),
+            [["2026-12-03T02:51:10", "circuit:spa", "False", "True"]],
+        )
+        self.assertEqual(len(s.events("2026-12-03", "2026-12-04")), 2)

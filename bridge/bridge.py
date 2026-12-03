@@ -7,7 +7,7 @@ circuit ID. See DESIGN.md for the API contract.
 """
 
 import argparse
-from datetime import date
+from datetime import date, datetime, timedelta
 import inspect
 import ipaddress
 import json
@@ -88,6 +88,8 @@ class Api:
             web.post("/api/heat/{body}/setpoint", self.set_setpoint),
             web.post("/api/lights", self.set_lights),
             web.get("/api/usage", self.get_usage),
+            web.get("/api/events", self.get_events),
+            web.get("/api/history", self.get_history),
             web.get("/api/schedules", self.get_schedules),
             web.post("/api/schedules", self.add_schedule),
             web.post(r"/api/schedules/{id:\d+}", self.set_schedule),
@@ -174,6 +176,57 @@ class Api:
 
     USAGE_FIELDS = ["period", "dayType", "hour", "key", "source", "wh", "minutes"]
     USAGE_MAX_DAYS = 800
+    HISTORY_MAX_DAYS = 7
+
+    @staticmethod
+    def _local_range(request, max_days):
+        """?from=&to= as naive pool-local datetimes (YYYY-MM-DD or
+        YYYY-MM-DDTHH:MM). A bare 'to' date means the end of that day."""
+        q = request.query
+        try:
+            start = datetime.fromisoformat(q.get("from", ""))
+            to = q.get("to", "")
+            end = datetime.fromisoformat(to) + (timedelta(days=1) if len(to) == 10 else timedelta())
+        except ValueError:
+            return None, None, bad_request("from and to must be YYYY-MM-DD or YYYY-MM-DDTHH:MM")
+        if end <= start or end - start > timedelta(days=max_days):
+            return None, None, bad_request(f"to must be after from, at most {max_days} days")
+        return start, end, None
+
+    async def get_events(self, request):
+        """The change log (recorder.py): every change in circuits, heaters,
+        freeze mode, valve delays and the pool link, to ~10 s."""
+        if self.store is None:
+            return web.json_response({"error": "usage log unavailable"}, status=503)
+        start, end, error = self._local_range(request, self.USAGE_MAX_DAYS)
+        if error:
+            return error
+        return web.json_response(
+            {
+                "fields": ["at", "name", "old", "new"],
+                "rows": self.store.events(start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+                "timeZone": self.config.get("timeZone", "America/Los_Angeles"),
+            }
+        )
+
+    async def get_history(self, request):
+        """The controller's own history for a window: what the panel itself
+        recorded, including the air temperature freeze protection acts on."""
+        fetch = getattr(self.backend, "fetch_history", None)
+        if fetch is None:
+            return web.json_response({"error": "not supported"}, status=404)
+        start, end, error = self._local_range(request, self.HISTORY_MAX_DAYS)
+        if error:
+            return error
+        try:
+            history = await fetch(start, end)
+        except BackendUnavailable:
+            return web.json_response({"error": COM_POOL_UNREACHABLE}, status=503)
+        iso = lambda t: t.isoformat(timespec="minutes")
+        return web.json_response(
+            {name: [[iso(a), b if isinstance(b, int) else iso(b)] for a, b in items]
+             for name, items in history.items()}
+        )
 
     async def get_usage(self, request):
         if self.store is None:
